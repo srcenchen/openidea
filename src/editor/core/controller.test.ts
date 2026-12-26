@@ -28,7 +28,9 @@ import {
   useProjectViewLead,
 } from "@/workbench/contributions";
 import { registerActions } from "@/platform/actions";
-import { IpcError, type ErrorKind } from "@/platform/ipc";
+import { commands, IpcError, type ErrorKind } from "@/platform/ipc";
+import { setInvokeRoute } from "@/platform/tauriCore";
+import { lspDoc } from "@/editor/lsp/lsp";
 import { useProject } from "@/platform/project";
 import { useRemote } from "@/platform/remote";
 import { hideContextMenu, resolveMenuItems, useContextMenuStore } from "@/ui";
@@ -422,6 +424,57 @@ describe("EditorController", () => {
     expect(ctrl.manager.get("/p/a.ts")).toBeUndefined();
     expect(findTab(useTabs.getState(), fileKey("/p/a.ts"))).toBeNull();
     expect(ctrl.activePath()).toBe("/p/b.ts");
+  });
+
+  it.each([
+    ["editor", true],
+    ["window", true],
+    ["tab", true],
+    ["editor", false],
+  ] as const)("formats edited Go code on %s blur with autosave=%s", async (where, autoSave) => {
+    const path = "/p/main.go";
+    const initial = "package main\n";
+    const previous = useProject.getState().settings;
+    useProject.setState({ settings: { files: { autoSave } } as never });
+    const unregister = registerEditorContribution({ id: "test-go", extensions: (ctx) => lspDoc.of(ctx) });
+    setInvokeRoute(() => null);
+    onTestFinished(() => {
+      setInvokeRoute(null);
+      unregister();
+      useProject.setState({ settings: previous });
+      vi.restoreAllMocks();
+    });
+    const backend = createMemoryBackend({ [path]: initial, "/p/b.txt": "other\n" });
+    ctrl = new EditorController(backend);
+    ctrl.start();
+    await ctrl.openFile(path, { focus: false });
+    const slot = ctrl.activeSlot!;
+    const view = slot.mount(document.body);
+    const formatting = vi.spyOn(commands, "lspFormat").mockResolvedValue({
+      status: "ok",
+      data: [{ range: { start: { line: 2, col: 11 }, end: { line: 2, col: 11 } }, new_text: " " }],
+    });
+    const imports = vi.spyOn(commands, "lspSourceActionText").mockResolvedValue({
+      status: "ok",
+      data: [{ range: { start: { line: 1, col: 0 }, end: { line: 2, col: 0 } }, new_text: "" }],
+    });
+    ctrl.onBlur(slot);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(formatting).not.toHaveBeenCalled();
+    view.dispatch({
+      changes: { from: initial.length, insert: 'import "os"\nfunc main(){}\n' },
+      userEvent: "input.type",
+    });
+    if (where === "window") window.dispatchEvent(new Event("blur"));
+    else if (where === "tab") await ctrl.openFile("/p/b.txt", { focus: false });
+    else ctrl.onBlur(slot);
+    const expected = initial + "func main() {}\n";
+    await vi.waitFor(() => {
+      expect(view.state.doc.toString()).toBe(expected);
+      expect(backend.files.get(path)).toBe(autoSave ? expected : initial);
+    });
+    expect(formatting).toHaveBeenCalledOnce();
+    expect(imports).toHaveBeenCalledOnce();
   });
 
   it("holds queued and new blur saves across overlapping close prompts", async () => {

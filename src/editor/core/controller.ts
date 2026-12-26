@@ -4,6 +4,7 @@
  * this singleton; other features use the EditorService and editor/api.
  */
 import { saveOnBlur } from "./saveOnBlur";
+import { formatDocument } from "@/editor/lsp/format";
 import type { ReactNode } from "react";
 import { create } from "zustand";
 import { setContext } from "@/platform/context";
@@ -634,8 +635,8 @@ export class EditorController implements SlotHost {
       }),
     );
     const onWindowBlur = () => {
+      void this.saveAfterBlur(this.activeSlot, true);
       if (this.autoSave() && !this.closeSession) {
-        void this.manager.saveAll("auto");
         void this.saveCustomDocuments(true).catch((e) => this.documentError(e));
       }
     };
@@ -698,6 +699,38 @@ export class EditorController implements SlotHost {
     return this.autoSaveHolds === 0 && this.manager.settings()?.files?.autoSave !== false;
   }
 
+  // An edited Go tab needs formatting (null) or is already being formatted (a promise).
+  // A tab switch, editor blur and window deactivation can all report the same focus loss.
+  private readonly goBlurFormats = new WeakMap<EditorSlot, Promise<unknown> | null>();
+
+  private async saveAfterBlur(slot: EditorSlot | null, all = false) {
+    const allowed = () => !this.closeSession && !this.closeRequests && !this.autoSaveHolds;
+    if (!allowed()) return;
+    const view = slot?.live;
+    if (slot && view && this.goBlurFormats.has(slot)) {
+      let job = this.goBlurFormats.get(slot);
+      if (!job) {
+        const text = view.state.doc;
+        job = formatDocument(view, {
+          explicit: false,
+          selectionOnly: false,
+          blurStillValid: () =>
+            allowed() &&
+            slot.live === view &&
+            view.state.doc === text &&
+            !view.state.readOnly &&
+            slot.model.getMeta().language === "go",
+        }).catch((e) => console.warn("Go formatting failed", e));
+        this.goBlurFormats.set(slot, job);
+      }
+      await job;
+      if (this.goBlurFormats.get(slot) === job) this.goBlurFormats.delete(slot);
+    }
+    if (!allowed() || !this.autoSave()) return;
+    if (all) await this.manager.saveAll("auto");
+    else if (slot && !slot.disposed) await slot.model.save("auto").catch(() => {});
+  }
+
   // --- tab store reactions -------------------------------------------------
 
   private onTabsChanged(prev: TabsState, next: TabsState) {
@@ -755,14 +788,15 @@ export class EditorController implements SlotHost {
 
     // Save only a document that remains open. A discarded/closing document must
     // never be saved by the tab removal that follows its close decision.
-    if (this.autoSave() && !this.closeSession) {
+    if (!this.closeSession && !this.autoSaveHolds) {
       const saved = new Set<string>();
       const open = openKeys(next);
       for (const [paneId, pane] of Object.entries(prev.panes)) {
         const now = next.panes[paneId];
         if (pane.active && now && now.active !== pane.active) {
           const slot = this.slots.get(pane.active);
-          if (slot) void slot.model.save("auto").catch(() => {});
+          if (slot) void this.saveAfterBlur(slot);
+          if (!this.autoSave()) continue;
           const input = pane.tabs.find((t) => t.id === pane.active)?.input;
           if (input && open.has(input.key) && !saved.has(input.key) && !this.preparedDocuments.has(input.key)) {
             saved.add(input.key);
@@ -1088,13 +1122,10 @@ export class EditorController implements SlotHost {
 
   onBlur(slot: EditorSlot) {
     setContext("editorTextFocus", false);
-    if (!this.autoSave() || this.closeSession || this.closeRequests) return;
+    if (this.autoSaveHolds || this.closeSession || this.closeRequests) return;
     saveOnBlur(
       () => !!slot.view?.hasFocus,
-      () => {
-        // A close prompt may have taken focus while this blur was queued.
-        if (this.autoSave() && !this.closeSession && !this.closeRequests) void slot.model.save("auto").catch(() => {});
-      },
+      () => void this.saveAfterBlur(slot),
     );
   }
 
@@ -1121,6 +1152,7 @@ export class EditorController implements SlotHost {
   }
 
   onUserEdit(slot: EditorSlot) {
+    if (slot.model.getMeta().language === "go" && !slot.ctx.large) this.goBlurFormats.set(slot, null);
     if (!slot.model.virtual) {
       const c = slot.caret();
       this.edits.record({ path: slot.model.path, line: c.line, col: c.col });

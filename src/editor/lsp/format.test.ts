@@ -240,6 +240,84 @@ const viewOf = () =>
 const wholeFile = (): TextEdit[] =>
   lines.map((_, line) => ({ range: { start: { line, col: 1 }, end: { line, col: 3 } }, new_text: " " }));
 
+describe("Go reformatting", () => {
+  const source = 'package main\nimport "os"\nfunc main(){}\n';
+  const formatted = 'package main\n\nimport "os"\n\nfunc main() {}\n';
+  const formatEdit = {
+    range: { start: { line: 0, col: 0 }, end: { line: 3, col: 0 } },
+    new_text: formatted,
+  };
+  const removeImport = {
+    range: { start: { line: 2, col: 0 }, end: { line: 4, col: 0 } },
+    new_text: "",
+  };
+  let view: EditorView;
+  beforeEach(() => {
+    setInvokeRoute(() => null);
+    view = new EditorView({
+      doc: source,
+      extensions: [
+        history(),
+        lsp.lspDoc.of({ doc: 1, path: "/p/main.go", language: "go", uiMode: null, readOnly: false }),
+      ],
+    });
+    vi.spyOn(commands, "lspFormat").mockResolvedValue({ status: "ok", data: [formatEdit] });
+    vi.spyOn(commands, "lspSourceActionText").mockResolvedValue({ status: "ok", data: [removeImport] });
+  });
+  afterEach(() => {
+    view.destroy();
+    setInvokeRoute(null);
+    vi.restoreAllMocks();
+  });
+
+  it("organizes the formatted snapshot and undoes both operations together", async () => {
+    expect((await reformatCode(view)).applied).toBe(true);
+    expect(commands.lspSourceActionText).toHaveBeenCalledWith(
+      "/p/main.go",
+      formatted,
+      "source.organizeImports",
+      expect.anything(),
+    );
+    expect(view.state.doc.toString()).toBe("package main\n\nfunc main() {}\n");
+    expect(undo(view)).toBe(true);
+    expect(view.state.doc.toString()).toBe(source);
+  });
+
+  it("removes an unused import even when gofmt has no edits and the whole file is selected", async () => {
+    view.dispatch({
+      changes: { from: 0, to: source.length, insert: formatted },
+      selection: { anchor: 0, head: formatted.length },
+    });
+    vi.mocked(commands.lspFormat).mockResolvedValue({ status: "ok", data: [] });
+    await reformatCode(view);
+    expect(view.state.doc.toString()).toBe("package main\n\nfunc main() {}\n");
+  });
+
+  it("leaves imports outside a selection or changed lines alone", async () => {
+    vi.mocked(commands.lspFormat).mockResolvedValue({ status: "ok", data: [] });
+    const from = view.state.doc.line(3).from;
+    view.dispatch({ selection: { anchor: from, head: source.length } });
+    await reformatCode(view);
+    await formatDocument(view, { explicit: true, ranges: [{ from, to: source.length }] });
+    expect(commands.lspSourceActionText).not.toHaveBeenCalled();
+  });
+
+  it("keeps the formatting if the import action is unavailable", async () => {
+    vi.mocked(commands.lspSourceActionText).mockRejectedValue(new Error("unavailable"));
+    await reformatCode(view);
+    expect(view.state.doc.toString()).toBe(formatted);
+  });
+
+  it("drops both edits if typing resumes during the import request", async () => {
+    vi.mocked(commands.lspSourceActionText).mockImplementation(async () => {
+      view.dispatch({ changes: { from: source.length, insert: "// typing" } });
+      return { status: "ok", data: [removeImport] };
+    });
+    await reformatCode(view);
+    expect(view.state.doc.toString()).toBe(source + "// typing");
+  });
+});
+
 describe("Ruff safe fixes on save", () => {
   beforeEach(() => ruffFix.mockReset());
   afterEach(() => vi.restoreAllMocks());

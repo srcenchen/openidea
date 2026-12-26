@@ -10,10 +10,10 @@ import styles from "./format.module.css";
 import { getIndentation, indentUnit } from "@codemirror/language";
 import { diff } from "@codemirror/merge";
 import { isolateHistory } from "@codemirror/commands";
-import { Facet, Transaction, type EditorState, type Text, type TransactionSpec } from "@codemirror/state";
+import { ChangeSet, Facet, Transaction, type EditorState, type Text, type TransactionSpec } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import type { ExternalFormatter } from "@/bindings";
-import { call, commands, IpcError } from "@/platform/ipc";
+import { call, commands, IpcError, nextRequestId } from "@/platform/ipc";
 import { notifications } from "@/workbench/contributions";
 import { shortcutLabel } from "@/platform/keymap";
 import { executeAction } from "@/platform/actions";
@@ -118,6 +118,8 @@ interface FormatDocumentOptions {
   explicit: boolean;
   selectionOnly?: boolean;
   onSave?: boolean;
+  /** A blur can race with a tab closing or a new edit while the server is working. */
+  blurStillValid?: () => boolean;
   /** Runs this external formatter whatever the settings select (Reformat with Prettier/oxfmt/Biome/dprint). */
   tool?: ExternalFormatter;
   /** Formats only these ranges, e.g. the text changed since the last commit; an empty list formats nothing. */
@@ -132,6 +134,22 @@ interface OffsetRange {
 }
 
 type Change = { from: number; to: number; insert: string };
+
+/** gopls formats and organizes separately. Compose both edits against the original for a single undo. */
+async function organizeGoImports(path: string, doc: Text, formatted: Change[]): Promise<Change[]> {
+  const first = ChangeSet.of(formatted, doc.length);
+  const text = first.apply(doc);
+  const edits = await lspRequest(() =>
+    commands.lspSourceActionText(path, text.toString(), "source.organizeImports", nextRequestId()),
+  ).catch(() => []);
+  if (!edits.length) return formatted;
+  const imports = ChangeSet.of(textEditsToChanges(text, edits), text.length);
+  const result: Change[] = [];
+  first.compose(imports).iterChanges((from, to, _a, _b, insert) => {
+    result.push({ from, to, insert: insert.toString() });
+  });
+  return result;
+}
 
 /** `changes` inside `range` (some servers answer a range request with whole-file edits). */
 const within = (changes: readonly Change[], range: OffsetRange | null) =>
@@ -203,11 +221,15 @@ async function format(target: EditorView | DocumentAttachment, opts: FormatDocum
   if (snapshot === null && (!doc || doc.readOnly)) return NOTHING;
   // The server formats the backend's copy: let pending keystrokes reach it first.
   if (view && doc) await whenSynced(view);
+  if (opts.blurStillValid && !opts.blurStillValid()) return NOTHING;
   const state = view?.state ?? stateBeforeSync;
-  const targets = targetRanges(state, opts);
+  const go = doc?.language === "go" && (opts.explicit || !!opts.blurStillValid) && !opts.tool && !opts.safeFix;
+  const sel = state.selection.main;
+  const targets =
+    go && !opts.ranges && sel.from === 0 && sel.to === state.doc.length ? [null] : targetRanges(state, opts);
   if (!targets.length) return NOTHING;
   const options = formatOptionsOf(state);
-  const formatted: Change[] = [];
+  let formatted: Change[] = [];
   try {
     // Each range is formatted independently; requests run together and edits are collected in range order.
     const editsPerTarget = await Promise.all(
@@ -225,6 +247,8 @@ async function format(target: EditorView | DocumentAttachment, opts: FormatDocum
     );
     for (const [i, target] of targets.entries())
       formatted.push(...within(textEditsToChanges(state.doc, editsPerTarget[i]!), opts.ranges || !doc ? target : null));
+    if (go && targets[0] === null && view?.state.doc === state.doc)
+      formatted = await organizeGoImports(doc.path, state.doc, formatted);
   } catch (e) {
     const formatter =
       e instanceof IpcError && e.data?.type === "tool"
@@ -267,6 +291,7 @@ async function format(target: EditorView | DocumentAttachment, opts: FormatDocum
     } else reportLspError(view, e, opts.explicit);
     return isUnavailable(e) ? { ...NOTHING, noFormatter: true } : NOTHING;
   }
+  if (opts.blurStillValid && !opts.blurStillValid()) return NOTHING;
   const unchanged = "context" in target ? target.contents().eq(state.doc) : target.state.doc === state.doc;
   if (!unchanged) {
     if (view && opts.explicit) showHint(view, "The file changed while formatting; try again");
@@ -588,8 +613,8 @@ export async function reformatDialog(
         };
         setReformatChangedTextOnly(lastOptions.changedTextOnly);
         view.focus();
-        if (options.optimizeImports) await steps.optimizeImports(view);
         const wholeFile = !options.selectionOnly && !options.changedTextOnly;
+        if (options.optimizeImports && !(wholeFile && ctx.language === "go")) await steps.optimizeImports(view);
         // Members move as a whole, so only a whole-file run rearranges them.
         if (options.rearrange && wholeFile) await steps.rearrange?.(view);
         // The changed lines again: optimizing imports may have moved them.
